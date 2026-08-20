@@ -25,13 +25,20 @@ from typing import (
 import mlx.core as mx
 import mlx.nn as nn
 
-if os.getenv("MLXLM_USE_MODELSCOPE", "False").lower() == "true":
+_USE_MODELSCOPE = os.getenv("MLXLM_USE_MODELSCOPE", "False").lower() == "true"
+
+if _USE_MODELSCOPE:
     try:
         from modelscope import snapshot_download
     except ImportError:
         raise ImportError("Run `pip install modelscope` to use ModelScope.")
+    # ModelScope's snapshot_download has no local_files_only equivalent, so
+    # the cache-only fast path in `_download` below is gated on the HF
+    # backend and this is never referenced when it's off.
+    LocalEntryNotFoundError = None
 else:
     from huggingface_hub import snapshot_download
+    from huggingface_hub.utils import LocalEntryNotFoundError
 
 # For large models with lots of files
 resource.setrlimit(resource.RLIMIT_NOFILE, (2048, 4096))
@@ -250,6 +257,24 @@ def _download(
 
     if not model_path.exists():
         allow_patterns = allow_patterns or DEFAULT_ALLOW_PATTERNS
+        if not _USE_MODELSCOPE:
+            # A fully-cached repo doesn't need the network at all -- avoid
+            # paying a Hub API round-trip (to check for updates) on every
+            # single load() call just to end up serving the same cached
+            # snapshot. Only fall back to the online path when the cache
+            # can't satisfy the request (missing repo, missing revision,
+            # incomplete snapshot, etc).
+            try:
+                return Path(
+                    snapshot_download(
+                        path_or_hf_repo,
+                        revision=revision,
+                        allow_patterns=allow_patterns,
+                        local_files_only=True,
+                    )
+                )
+            except LocalEntryNotFoundError:
+                pass
         model_path = Path(
             snapshot_download(
                 path_or_hf_repo,
