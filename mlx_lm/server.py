@@ -1198,6 +1198,7 @@ class APIHandler(BaseHTTPRequestHandler):
         self._validate("adapter", str, optional=True)
         self._validate("seed", int, optional=True)
         self._validate("logit_bias", dict, optional=True)
+        self._validate("chat_template_kwargs", dict, optional=True)
 
         if self.logit_bias is not None:
             try:
@@ -1371,7 +1372,23 @@ class APIHandler(BaseHTTPRequestHandler):
                 progress_callback=keepalive_callback,
             )
         except Exception as e:
-            self._set_completion_headers(404)
+            if isinstance(e, FileNotFoundError):
+                # The requested model/adapter/draft-model genuinely
+                # doesn't exist -- this is the only case that is actually
+                # a missing resource.
+                status = 404
+            elif isinstance(e, (ValueError, TypeError, KeyError)):
+                # Invalid request/configuration data (e.g. an unsupported
+                # sampling parameter or a malformed chat_template_kwargs)
+                # is a client error, not a missing resource.
+                status = 400
+            else:
+                # An unexpected failure during generation (e.g. a runtime
+                # error while running the model) is a server error and
+                # should not be silently mislabeled as 404.
+                logging.error(f"Unexpected error during generation: {e}", exc_info=True)
+                status = 500
+            self._set_completion_headers(status)
             self.end_headers()
             self.wfile.write(json.dumps({"error": str(e)}).encode())
             return
