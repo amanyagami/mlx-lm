@@ -1514,6 +1514,33 @@ class APIHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(response_json)
                 self.wfile.flush()
+        except Exception as e:
+            # A failure partway through generation must never leave the
+            # client waiting indefinitely for bytes that are never coming.
+            logging.error(f"Error while streaming generation: {e}", exc_info=True)
+            try:
+                if self.stream:
+                    # Headers (200) were already flushed when the stream
+                    # started, so we can't change the status now -- but we
+                    # can still terminate the SSE stream cleanly instead of
+                    # just dropping the socket, since some clients only
+                    # stop waiting on an explicit `[DONE]`.
+                    err_resp = {
+                        "error": {"message": str(e), "type": type(e).__name__}
+                    }
+                    self.wfile.write(f"data: {json.dumps(err_resp)}\n\n".encode())
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                else:
+                    # Headers for the non-streaming response are buffered
+                    # and only flushed once the body is ready, so nothing
+                    # has reached the client yet -- make sure this
+                    # connection is torn down rather than left half-open on
+                    # a keep-alive socket the client is still reading from.
+                    self.close_connection = True
+            except OSError:
+                pass  # client already disconnected
+            raise
         finally:
             ctx.stop()
 
