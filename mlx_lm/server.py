@@ -303,6 +303,19 @@ class ModelProvider:
         if cli_args.chat_template:
             self._tokenizer_config["chat_template"] = cli_args.chat_template
 
+    def _register_model_alias(self, model_path):
+        """
+        Let a short name -- the basename of a loaded model's path -- resolve
+        to the already-loaded model instead of falling through to a remote
+        Hub lookup. E.g. after `--model /path/to/qwen3.5-4bit`, a request
+        for `"model": "qwen3.5-4bit"` should be served locally rather than
+        failing with a 404 from the HuggingFace API. A no-op for a bare HF
+        repo id with no `/` in it, since it's already its own basename.
+        """
+        alias = Path(model_path).name
+        if alias and alias != model_path:
+            self._model_map[alias] = model_path
+
     def _load(self, model_path, adapter_path=None, draft_model_path=None):
         if self.is_distributed and (
             adapter_path is not None or draft_model_path is not None
@@ -348,12 +361,17 @@ class ModelProvider:
                     "Draft model tokenizer does not match model tokenizer. "
                     "Speculative decoding may not work as expected."
                 )
+            self._register_model_alias(draft_model_path)
 
         # Compute batchability
         is_batchable = draft_model is None
         is_batchable = is_batchable and all(
             hasattr(c, "merge") for c in make_prompt_cache(model)
         )
+
+        # Let a request use this model's basename as shorthand for its full
+        # path/repo id on subsequent requests.
+        self._register_model_alias(model_path)
 
         # Update the member variables
         self.model_key = (model_path, adapter_path, draft_model_path)
