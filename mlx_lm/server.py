@@ -1,10 +1,12 @@
 # Copyright © 2023-2024 Apple Inc.
 
 import argparse
+import ipaddress
 import json
 import logging
 import pickle
 import platform
+import secrets
 import socket
 import time
 import uuid
@@ -48,6 +50,32 @@ from .utils import _parse_size, load, sharded_load
 def get_system_fingerprint():
     gpu_arch = mx.device_info()["architecture"]
     return f"{__version__}-{mx.__version__}-{platform.platform()}-{gpu_arch}"
+
+
+def is_loopback_host(host: str) -> bool:
+    """
+    Return True if `host` only ever binds the server to this machine.
+
+    Anything else (0.0.0.0, ::, a LAN/public IP, a hostname, ...) is
+    treated as a remote binding, since it can accept connections from
+    other machines.
+    """
+    if host in ("localhost",):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        # Not a literal IP (e.g. a hostname). Resolve it and only trust it
+        # as loopback if every address it resolves to is loopback -- a
+        # hostname that could resolve to a non-loopback address is not
+        # safe to treat as local-only.
+        try:
+            infos = socket.getaddrinfo(host, None)
+        except socket.gaierror:
+            return False
+        return bool(infos) and all(
+            ipaddress.ip_address(info[4][0]).is_loopback for info in infos
+        )
 
 
 class ToolCallFormatter:
@@ -1047,10 +1075,40 @@ class APIHandler(BaseHTTPRequestHandler):
         self._set_completion_headers(204)
         self.end_headers()
 
+    def _check_auth(self) -> bool:
+        """
+        Enforce the API key, if one is configured.
+
+        Returns True if the request may proceed. Otherwise it has already
+        written a 401 response and the caller must return immediately.
+        """
+        # getattr, not a direct attribute access: cli_args can be any
+        # object a caller constructs (tests, library embedders, ...), and
+        # the absence of an api_key attribute must mean "no key configured"
+        # rather than crashing every request.
+        api_key = getattr(self.response_generator.cli_args, "api_key", None)
+        if not api_key:
+            return True
+
+        header = self.headers.get("Authorization", "")
+        scheme, _, token = header.partition(" ")
+        authorized = scheme == "Bearer" and secrets.compare_digest(token, api_key)
+        if not authorized:
+            self._set_completion_headers(401)
+            self.send_header("WWW-Authenticate", "Bearer")
+            self.end_headers()
+            self.wfile.write(
+                json.dumps({"error": "Invalid or missing API key"}).encode()
+            )
+        return authorized
+
     def do_POST(self):
         """
         Respond to a POST request from a client.
         """
+        if not self._check_auth():
+            return
+
         request_factories = {
             "/v1/completions": self.handle_text_completions,
             "/v1/chat/completions": self.handle_chat_completions,
@@ -1587,10 +1645,13 @@ class APIHandler(BaseHTTPRequestHandler):
         """
         Respond to a GET request from a client.
         """
-        if self.path.startswith("/v1/models"):
-            self.handle_models_request()
-        elif self.path == "/health":
+        if self.path == "/health":
+            # Liveness/readiness probes must stay reachable without a key.
             self.handle_health_check()
+        elif not self._check_auth():
+            return
+        elif self.path.startswith("/v1/models"):
+            self.handle_models_request()
         else:
             self._set_completion_headers(404)
             self.end_headers()
@@ -1745,6 +1806,18 @@ def main():
         help="Allowed origins (default: *)",
     )
     parser.add_argument(
+        "--api-key",
+        type=str,
+        default=None,
+        help=(
+            "Bearer token required in the 'Authorization: Bearer <token>' "
+            "header of every request except /health. Required when --host "
+            "is not a loopback address (e.g. 0.0.0.0), since binding to a "
+            "non-loopback host makes the server reachable from other "
+            "machines. Optional (but recommended) on loopback."
+        ),
+    )
+    parser.add_argument(
         "--draft-model",
         type=str,
         help="A model to be used for speculative decoding.",
@@ -1851,6 +1924,27 @@ def main():
         help="Use pipelining instead of tensor parallelism",
     )
     args = parser.parse_args()
+
+    if not is_loopback_host(args.host) and not args.api_key:
+        parser.error(
+            f"--api-key is required when binding to a non-loopback host "
+            f"({args.host!r}) -- otherwise anyone who can reach this "
+            "machine on the network can select models, adapters, and "
+            "draft models and run generation. Pass --api-key <token>, or "
+            "bind to a loopback address (127.0.0.1, ::1, localhost) if "
+            "this server should only be reachable locally."
+        )
+    if args.api_key and args.allowed_origins == "*":
+        # The wildcard default is fine for a same-machine, unauthenticated
+        # server, but a remote, authenticated deployment shouldn't also
+        # let any website's JavaScript talk to it cross-origin by default.
+        logging.warning(
+            "An --api-key is set; defaulting --allowed-origins to none "
+            "instead of the wildcard '*' default. Pass --allowed-origins "
+            "explicitly to allow specific browser origins."
+        )
+        args.allowed_origins = []
+
     if mx.metal.is_available():
         wired_limit = mx.device_info()["max_recommended_working_set_size"]
         mx.set_wired_limit(wired_limit)
