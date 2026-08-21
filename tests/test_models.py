@@ -1536,6 +1536,48 @@ class TestModels(unittest.TestCase):
             model, args.model_type, args.vocab_size, args.num_hidden_layers
         )
 
+    def test_gemma3_text_make_cache_respects_max_kv_size(self):
+        from mlx_lm.models import gemma3_text
+
+        args = gemma3_text.ModelArgs(
+            model_type="gemma3_text",
+            hidden_size=128,
+            num_hidden_layers=12,
+            intermediate_size=256,
+            num_attention_heads=4,
+            head_dim=32,
+            rms_norm_eps=1e-4,
+            num_key_value_heads=1,
+            sliding_window=1024,
+            sliding_window_pattern=6,
+        )
+        model = gemma3_text.Model(args)
+
+        # No max_kv_size -> sliding layers keep the model's own window and
+        # stay untrimmable past it, exactly as before.
+        default_cache = make_prompt_cache(model)
+        sliding = [c for c in default_cache if isinstance(c, RotatingKVCache)]
+        self.assertTrue(sliding)
+        self.assertTrue(all(c.max_size == 1024 for c in sliding))
+
+        # A smaller max_kv_size must cap the sliding-window RotatingKVCache
+        # layers instead of being silently ignored (#118) -- otherwise the
+        # cache becomes untrimmable past the model's hardcoded
+        # sliding_window regardless of what was requested.
+        capped_cache = make_prompt_cache(model, max_kv_size=128)
+        capped_sliding = [c for c in capped_cache if isinstance(c, RotatingKVCache)]
+        self.assertTrue(all(c.max_size == 128 for c in capped_sliding))
+
+        # A larger max_kv_size can't exceed what the model was trained
+        # with -- capping is one-directional.
+        larger_cache = make_prompt_cache(model, max_kv_size=4096)
+        larger_sliding = [c for c in larger_cache if isinstance(c, RotatingKVCache)]
+        self.assertTrue(all(c.max_size == 1024 for c in larger_sliding))
+
+        # The plain KVCache layers (global attention) are untouched either way.
+        for cache in (default_cache, capped_cache, larger_cache):
+            self.assertTrue(any(isinstance(c, KVCache) for c in cache))
+
     def test_gemma4_text(self):
         from mlx_lm.models import gemma4_text
 
