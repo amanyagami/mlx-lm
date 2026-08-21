@@ -367,8 +367,24 @@ class ModelProvider:
             self.load("default_model", None, "default_model")
 
     def load(self, model_path, adapter_path=None, draft_model_path=None):
+        # `_adapter_map` is keyed by the same alias as `_model_map` (e.g.
+        # "default_model"), so it must be resolved against the *original*
+        # model_path before model_path itself is rewritten to the real
+        # path below -- otherwise the lookup key no longer matches
+        # anything in `_adapter_map` and a CLI-provided --adapter-path is
+        # silently dropped.
+        #
+        # Only consult the map when the caller didn't already provide an
+        # explicit adapter_path. `dict.get(key, default)` only falls back
+        # to `default` when `key` is *absent* -- since "default_model" is
+        # always present in `_adapter_map` (possibly mapped to None), using
+        # `.get(model_path, adapter_path)` here would silently overwrite an
+        # explicit per-request adapter (e.g. `{"model": "default_model",
+        # "adapters": "/some/adapter"}`) with whatever `--adapter-path` the
+        # server started with, which is exactly backwards.
+        if adapter_path is None:
+            adapter_path = self._adapter_map.get(model_path)
         model_path = self._model_map.get(model_path, model_path)
-        adapter_path = self._adapter_map.get(model_path, adapter_path)
         draft_model_path = self._draft_model_map.get(draft_model_path, draft_model_path)
 
         model_key = (model_path, adapter_path, draft_model_path)
